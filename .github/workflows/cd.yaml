@@ -1,0 +1,104 @@
+name: CD - Deploy to AKS
+
+on:
+  workflow_call:
+    inputs:
+      deploy_environment:
+        description: 'The target environment (staging or production)'
+        required: true
+        type: string
+    secrets:
+      AZURE_CREDENTIALS:
+        required: true
+      AKS_CLUSTER_NAME:
+        required: true
+      AKS_RESOURCE_GROUP:
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.deploy_environment }} # Sets GitHub environment (for approvals/protection)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Kubernetes context (Get AKS credentials)
+        uses: azure/aks-set-context@v3
+        with:
+          resource-group: ${{ secrets.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ secrets.AKS_CLUSTER_NAME }}
+
+      # 1. APPLY INFRASTRUCTURE (including the LoadBalancer Service)
+      - name: Deploy Infrastructure (Services, DBs, RabbitMQ)
+        run: |
+          # This deploys all resources for the specific environment (staging/production)
+          # The frontend service (LoadBalancer) is created here, starting the IP assignment.
+          kubectl apply -f k8s/${{ inputs.deploy_environment }}/app-manifests.yaml
+
+      # 2. RETRIEVE DYNAMIC FRONTEND IP
+      - name: Wait for and Get Frontend External IP
+        id: get_ip
+        run: |
+          NAMESPACE="${{ inputs.deploy_environment }}"
+          FRONTEND_IP=""
+          echo "Waiting for frontend LoadBalancer IP in namespace $NAMESPACE..."
+          
+          # Loop for up to 5 minutes (60 tries * 5 seconds)
+          for i in $(seq 1 60); do
+            FRONTEND_IP=$(kubectl get service frontend -n $NAMESPACE --output jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            if [[ -n "$FRONTEND_IP" ]]; then
+              echo "Frontend IP found: $FRONTEND_IP"
+              echo "FRONTEND_IP=$FRONTEND_IP" >> $GITHUB_ENV # Set as env var for next steps
+              break
+            fi
+            echo -n "."
+            sleep 5
+          done
+          
+          if [[ -z "$FRONTEND_IP" ]]; then
+            echo "Error: Frontend LoadBalancer IP not assigned after timeout."
+            exit 1 # Fail the job
+          fi
+          
+      # 3. INJECT IP AND COMPLETE DEPLOYMENT
+      - name: Inject Dynamic IP and Rollout Deployment
+        run: |
+          NAMESPACE="${{ inputs.deploy_environment }}"
+          
+          # Inject the LoadBalancer IP into the Frontend Deployment as an environment variable
+          # This automatically triggers a rolling restart of the frontend Pods with the correct config.
+          kubectl set env deployment/frontend \
+            FRONTEND_API_URL="http://${{ env.FRONTEND_IP }}:80" \
+            -n $NAMESPACE
+
+      # 4. ACCEPTANCE TESTING (STAGING ONLY)
+      - name: Run Simple Acceptance Test
+        if: inputs.deploy_environment == 'staging'
+        run: |
+          echo "Running simple curl test on staging frontend..."
+          # The curl command waits up to 30 seconds for a successful connection
+          curl -s --retry 5 --retry-delay 5 http://${{ env.FRONTEND_IP }}:80 | grep "<html>" 
+          if [ $? -ne 0 ]; then
+            echo "Acceptance Test Failed: Frontend did not respond with <html> tag."
+            exit 1
+          fi
+          echo "Acceptance Test Passed!"
+
+      # 5. DESTROY STAGING ENVIRONMENT
+      - name: Destroy Staging Environment
+        if: inputs.deploy_environment == 'staging' && always() # Always runs, even if tests fail, to clean up
+        run: |
+          echo "Destroying disposable staging environment..."
+          kubectl delete namespace staging --ignore-not-found=true --timeout=5m
+          echo "Staging environment destroyed."
+      
+      - name: Logout from Azure
+        run: az logout
+        if: always()
